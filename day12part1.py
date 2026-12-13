@@ -1,7 +1,7 @@
 
 from dataclasses import dataclass
 from enum import Enum, StrEnum, auto
-from functools import reduce
+from functools import cache, reduce
 from itertools import accumulate, chain, combinations, repeat
 import re
 from typing import Annotated
@@ -158,15 +158,31 @@ def _merge_two_room_openings_horizontally(room1: RoomOpenings, room2: RoomOpenin
         TOP = Side.LEFT
         BOTTOM = Side.RIGHT
 
-    closings = sorted(room1.openings[RIGHT] & room2.openings[LEFT])
+    left_room_right_openings = {
+        opening.pos: opening
+        for opening in room1.openings[RIGHT]
+    }
+
+    right_room_left_openings = {
+        opening.pos: opening
+        for opening in room2.openings[LEFT]
+    }
+
+    closings_pos = (
+        set(pos for pos in left_room_right_openings) &
+        set(pos for pos in right_room_left_openings))
+
+    closings = sorted(
+        (left_room_right_openings[pos], right_room_left_openings[pos])
+        for pos in closings_pos)
 
     def get_min_distance(opening1: Opening, opening2: Opening, 
                          distances1: frozendict[UnorderedPair[Opening], int | float], 
                          distances2: frozendict[UnorderedPair[Opening], int | float]) -> int | float:
         return min(
-            (distances2[frozenset((closing1, closing2))] + min(
-                distances1[frozenset((opening1, closing1))] + distances1[frozenset((opening2, closing2))],
-                distances1[frozenset((opening1, closing2))] + distances1[frozenset((opening2, closing1))]
+            (distances2[frozenset((closing1[1], closing2[1]))] + 2 + min(
+                distances1[frozenset((opening1, closing1[0]))] + distances1[frozenset((opening2, closing2[0]))],
+                distances1[frozenset((opening1, closing2[0]))] + distances1[frozenset((opening2, closing1[0]))]
             ) for closing1, closing2 in combinations(closings, 2)),
             default=distances1[frozenset((opening1, opening2))])
     
@@ -182,13 +198,13 @@ def _merge_two_room_openings_horizontally(room1: RoomOpenings, room2: RoomOpenin
 
     left_room_openings = chain(
         room1.openings[TOP], room1.openings[BOTTOM], room1.openings[LEFT])
-    right_room_openings = chain(
-        room2.openings[TOP], room2.openings[BOTTOM], room2.openings[RIGHT])
+    right_room_openings = list(chain(
+        room2.openings[TOP], room2.openings[BOTTOM], room2.openings[RIGHT]))
 
     join_room_distances = frozendict(
-        (frozenset((left_room_opening, right_room_opening)), min(
-            ((room1.distances[frozenset((left_room_opening, closing))] +
-              room2.distances[frozenset((right_room_opening, closing))])
+        (frozenset((left_room_opening, right_room_opening)), 1 + min(
+            ((room1.distances[frozenset((left_room_opening, closing[0]))] +
+              room2.distances[frozenset((right_room_opening, closing[1]))])
              for closing in closings),
             default=float('inf')
         ))
@@ -290,7 +306,7 @@ def solve(rooms: list[Room]):
 
     rooms_by_name = { room.name: room for room in rooms }
 
-    # to memoize later
+    @cache
     def compute_room_openings(room_name: str, depth: int) -> RoomOpenings:
 
         assert depth >= 0
@@ -380,3 +396,41 @@ Room "2":
 if __name__ == '__main__':
 
     print(solve(parse(example)))
+
+'''
+
+gg spent too much time on this (but couldn't get it to work)
+
+review by gemini below
+
+oh i didn't know this is already the last qn
+
+'''
+
+"""
+## Code Review
+
+### Remaining Issues
+
+1. **`KeyError` from stale interior openings & swapped `closing` indices (`_merge_two_room_openings_horizontally`)**
+   - `left_room_distances` and `right_room_distances` iterate over *all* keys in `room1.distances` / `room2.distances` instead of filtering to only pairs of surviving exterior openings (`left_room_openings` / `right_room_openings`). Stale interior openings from earlier merges remain in `distances`, causing missing-key lookups (`KeyError`) and key collisions with exterior openings that share `(side, pos)`.
+   - `get_min_distance` hardcodes `closing[0]` for `distances1` and `closing[1]` for `distances2`, so calling `get_min_distance(..., room2.distances, room1.distances)` for `right_room_distances` looks up `room1`'s `RIGHT` opening in `room2.distances` and `room2`'s `LEFT` opening in `room1.distances`.
+
+2. **Double-counted step distances (`get_room_openings_of_cell` + merge seam cost)**
+   - `get_room_openings_of_cell(Cell.EMPTY)` assigns distance `1` per cell, and `_merge_two_room_openings_horizontally` also adds `+1` per seam crossing (`+2` in `get_min_distance`). A straight path of $N$ cells ($N - 1$ steps) gets counted as $2N - 1$.
+   - Either set intra-cell distances to `0` and seam crossings to `1` (gives $N - 1$ steps directly), or keep intra-cell at `1` and seam crossings at `0` (gives $N$, then subtract `1` at the end).
+
+3. **Single-crossing assumption in `get_min_distance`**
+   - `combinations(closings, 2)` assumes a path between two openings in `room1` enters `room2` at most once and exits once. That holds for recursive room merges (1 opening per side), but cell-level merges in `generate_room_openings` have multiple openings along a seam where a shortest path can weave back and forth.
+
+4. **Expansion depth in `solve`**
+   - `compute_room_openings('T', 0)` only evaluates `T`'s `5x5` mundane template. Per `day12.md`, `depth = 1` gives the `0`-expansion (`25x25`) example (`40` steps), and `depth = 9` gives Part 1's `8` recursive expansions + mundane deployment.
+
+### General Critique of Solution Idea
+
+- **Core abstraction (strong):** Reducing each `(room, depth)` block to its border openings and all-pairs shortest paths, and computing them bottom-up with memoization, is the right asymptotic approach. It collapses a $5^{10} \times 5^{10}$ grid into `O(depth * num_rooms)` small subproblems.
+- **Pairwise merging vs. whole-grid graph:** Composing a `5x5` grid piece-by-piece (left-to-right, then top-to-bottom) adds a lot of bookkeeping—translating coordinates at each step, projecting out interior seams, and handling multi-opening seams. Building a single small graph of all `5x5` sub-room boundary openings (at most ~100 nodes) and running shortest paths (e.g. Dijkstra / Floyd-Warshall) once per `(room, depth)` is much simpler and avoids intermediate seam-projection bugs.
+- **1D `Opening(side, pos)` coordinates:** Dropping the perpendicular coordinate works only if interior openings are strictly pruned on every merge; otherwise, openings at different `x` (or `y`) positions collide on the same `(side, pos)` key. Using full 2D coordinates or pruning interior openings prevents this.
+- **Unifying cells and rooms:** Using the same merge machinery for `1x1` cells (`generate_room_openings`) and `5x5` rooms is conceptually clean, but a plain BFS on the `5x5` mundane grid is much simpler and avoids the multi-opening seam edge case altogether (since each mundane room only has 1 opening per outer wall).
+"""
+
